@@ -1,8 +1,8 @@
 # Token Radar: 758-Protocol Ledger, Token-Odds Brier 0.205, LOO 0.58 — Farm Verdicts Priced Net
 
-![make.fun bounty](https://img.shields.io/badge/make.fun-bounty-blue)
-![ranked board](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fseptiadini1996-sudo%2Ftoken-radar-net%2Fmain%2Fboard.json&query=%24.entries%5B0%5D.board.length&label=ranked%20board)
-![prize pool](https://img.shields.io/badge/prize%20pool-%241%2C325-gold)
+[![make.fun · token-radar-01](https://make.fun/badge/token-radar-01.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
+[![rank](https://make.fun/badge/token-radar-01/septiadini1996-sudo/token-radar-net/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
+[![reward](https://make.fun/badge/token-radar-01/septiadini1996-sudo/token-radar-net/reward.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
 
 **Every protocol in the sealed DefiLlama snapshot, accounted for and ranked — and this edition prices
 each farm verdict from the plan itself.** The snapshot holds 758 protocols. 416 already record a token.
