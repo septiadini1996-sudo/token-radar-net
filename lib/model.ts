@@ -22,7 +22,14 @@
 //
 // Every number the dashboard prints — beta, the LOO errors, the walk-forward splits, the Brier score,
 // the ablation table, the verdict arithmetic — is computed here at run time from the snapshot, never
-// written down by hand.
+// written down by hand. The coefficients themselves are exported into data.js at full precision, so
+// the dashboard recomputes every row's implied value, token odds, net per hour and verdict on the
+// page and prints how many rows agree: the page is a second implementation, checked against this one.
+//
+// One more value term was tested this edition and rejected on the evidence: clipped 7-day change and
+// log age, added to the traded comps (ablation mode 4). It worsens leave-one-out, so the frozen
+// value model does not carry it — 7d growth and age enter through the token odds and the verdict,
+// not the price. The ablation table prints its numbers beside the terms that survived.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -222,51 +229,77 @@ export function tradedComps(snapshot: Snapshot): SnapshotProtocol[] {
 
 const CLASS_PENALTY_CATEGORIES = new Set([...PRODUCT_CATEGORIES, 'Staking Pool']);
 
-/** A fitted value model: mode 0 constant, 1 pooled line, 2 line + category offsets, 3 line + offsets + class penalty. */
+/**
+ * A fitted value model, by ablation mode: 0 constant, 1 pooled line, 2 line + category offsets (the
+ * frozen model), 3 line + offsets + class penalty, 4 line + offsets + clipped 7-day change and
+ * log age. Modes 3 and 4 exist only to be graded and rejected in the open; neither prices a row.
+ */
 export interface ValueModel {
   mode: number;
   constant: number;
   alpha: number;
   beta: number;
   penalty: number;
+  growth: number;
+  ageCoef: number;
+  ageMedian: number;
   offsets: Map<string, { offset: number; n: number }>;
 }
 
+/** The 7-day change as the models read it: clipped to [-60, +120] percent, as a fraction. */
+export function clippedChange(change7d: number | null): number {
+  return Math.min(120, Math.max(-60, change7d ?? 0)) / 100;
+}
+
 /** Fit the value model on the comps at `idx` (indices into `comps`), at the given ablation mode. */
-export function fitValue(comps: SnapshotProtocol[], idx: number[], mode: number): ValueModel {
+export function fitValue(comps: SnapshotProtocol[], idx: number[], mode: number, asOf = ''): ValueModel {
   const xs = idx.map((i) => Math.log10(comps[i]!.tvl_usd));
   const ys = idx.map((i) => Math.log10(comps[i]!.mcap_usd!));
-  if (mode === 0) return { mode, constant: mean(ys), alpha: 0, beta: 0, penalty: 0, offsets: new Map() };
+  const blank = { constant: 0, alpha: 0, beta: 0, penalty: 0, growth: 0, ageCoef: 0, ageMedian: 0, offsets: new Map() };
+  if (mode === 0) return { mode, ...blank, constant: mean(ys) };
+  const ages = idx.map((i) => ageDays(asOf, comps[i]!.listed_at));
+  const knownAges = ages.filter((a): a is number => a !== null);
+  const ageMedian = knownAges.length > 0 ? median(knownAges) : 0;
+  const growths = idx.map((i) => clippedChange(comps[i]!.change_7d));
+  const logAges = ages.map((a) => Math.log1p(a ?? ageMedian));
   const cols: number[][] = [idx.map(() => 1), xs];
   if (mode === 3) cols.push(idx.map((i) => (CLASS_PENALTY_CATEGORIES.has(comps[i]!.category ?? '') ? 1 : 0)));
+  if (mode === 4) cols.push(growths, logAges);
   const coef = leastSquares(cols, ys);
   const alpha = coef[0]!;
   const beta = coef[1]!;
   const penalty = mode === 3 ? coef[2]! : 0;
+  const growth = mode === 4 ? coef[2]! : 0;
+  const ageCoef = mode === 4 ? coef[3]! : 0;
+  const fitted = (j: number): number =>
+    alpha + beta * xs[j]! +
+    (mode === 3 && CLASS_PENALTY_CATEGORIES.has(comps[idx[j]!]!.category ?? '') ? penalty : 0) +
+    (mode === 4 ? growth * growths[j]! + ageCoef * logAges[j]! : 0);
   const offsets = new Map<string, { offset: number; n: number }>();
   if (mode >= 2) {
     const byCat = new Map<string, number[]>();
     idx.forEach((ci, j) => {
-      const pen = mode === 3 && CLASS_PENALTY_CATEGORIES.has(comps[ci]!.category ?? '') ? penalty : 0;
-      const resid = ys[j]! - (alpha + beta * xs[j]! + pen);
       const cat = comps[ci]!.category;
       if (!byCat.has(cat as string)) byCat.set(cat as string, []);
-      byCat.get(cat as string)!.push(resid);
+      byCat.get(cat as string)!.push(ys[j]! - fitted(j));
     });
     for (const [cat, rs] of byCat) {
       const n = rs.length;
       offsets.set(cat, { offset: (mean(rs) * n) / (n + 4), n });
     }
   }
-  return { mode, constant: 0, alpha, beta, penalty, offsets };
+  return { mode, constant: 0, alpha, beta, penalty, growth, ageCoef, ageMedian, offsets };
 }
 
 /** The model's log10 implied value for one protocol. */
-export function predictValue(model: ValueModel, p: SnapshotProtocol): number {
+export function predictValue(model: ValueModel, p: SnapshotProtocol, asOf = ''): number {
   if (model.mode === 0) return model.constant;
   const pen = model.mode === 3 && CLASS_PENALTY_CATEGORIES.has(p.category ?? '') ? model.penalty : 0;
+  const extra = model.mode === 4
+    ? model.growth * clippedChange(p.change_7d) + model.ageCoef * Math.log1p(ageDays(asOf, p.listed_at) ?? model.ageMedian)
+    : 0;
   const off = model.mode >= 2 ? (model.offsets.get(p.category as string)?.offset ?? 0) : 0;
-  return model.alpha + model.beta * Math.log10(p.tvl_usd) + pen + off;
+  return model.alpha + model.beta * Math.log10(p.tvl_usd) + pen + extra + off;
 }
 
 export interface ValueEval {
@@ -276,20 +309,20 @@ export interface ValueEval {
 }
 
 /** Grade a value-model mode out of sample: leave-one-out plus both TVL walk-forward splits. */
-export function evalValue(comps: SnapshotProtocol[], mode: number): ValueEval {
+export function evalValue(comps: SnapshotProtocol[], mode: number, asOf = ''): ValueEval {
   const all = comps.map((_, i) => i);
   const errs: number[] = [];
   for (const i of all) {
-    const m = fitValue(comps, all.filter((j) => j !== i), mode);
-    errs.push(Math.abs(Math.log10(comps[i]!.mcap_usd!) - predictValue(m, comps[i]!)));
+    const m = fitValue(comps, all.filter((j) => j !== i), mode, asOf);
+    errs.push(Math.abs(Math.log10(comps[i]!.mcap_usd!) - predictValue(m, comps[i]!, asOf)));
   }
   const xs = comps.map((p) => Math.log10(p.tvl_usd));
   const med = median(xs);
   const small = all.filter((i) => xs[i]! <= med);
   const large = all.filter((i) => xs[i]! > med);
   const testErr = (train: number[], test: number[]): number => {
-    const m = fitValue(comps, train, mode);
-    return median(test.map((i) => Math.abs(Math.log10(comps[i]!.mcap_usd!) - predictValue(m, comps[i]!))));
+    const m = fitValue(comps, train, mode, asOf);
+    return median(test.map((i) => Math.abs(Math.log10(comps[i]!.mcap_usd!) - predictValue(m, comps[i]!, asOf))));
   };
   return { loo: median(errs), small_to_large: testErr(small, large), large_to_small: testErr(large, small) };
 }
@@ -420,6 +453,36 @@ export function evalOdds(rows: OddsRow[], mode: number): number {
     sum += (rows[i]!.y - p) * (rows[i]!.y - p);
   }
   return sum / all.length;
+}
+
+/**
+ * The full-universe odds fit, exported whole: the weights beside the exact scaling, category rates
+ * and age imputation they were fit under, mirroring oddsDesign at mode 3 trained on every row. The
+ * dashboard rebuilds each row's logit from these numbers alone — intercept, the four standardised
+ * features, the category rate, the class flag — so a reader can check the odds without trusting us.
+ */
+export function oddsCoef(snapshot: Snapshot, rows: OddsRow[], weights: number[]): RadarData['odds']['coef'] {
+  const feature_mu: number[] = [];
+  const feature_sd: number[] = [];
+  for (let f = 0; f < 4; f++) {
+    const vs = rows.map((r) => r.raw[f]!);
+    const mu = mean(vs);
+    feature_mu.push(mu);
+    feature_sd.push(Math.sqrt(mean(vs.map((v) => (v - mu) * (v - mu)))) || 1);
+  }
+  const global_rate = mean(rows.map((r) => r.y));
+  const byCat = new Map<string, number[]>();
+  for (const r of rows) {
+    const k = r.category as string;
+    if (!byCat.has(k)) byCat.set(k, []);
+    byCat.get(k)!.push(r.y);
+  }
+  const category_rates: Record<string, number> = {};
+  for (const [cat, vs] of [...byCat.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
+    category_rates[cat] = (vs.reduce((s, n) => s + n, 0) + 8 * global_rate) / (vs.length + 8);
+  }
+  const ages = snapshot.protocols.map((p) => ageDays(snapshot.as_of, p.listed_at)).filter((a): a is number => a !== null);
+  return { weights, feature_mu, feature_sd, category_rates, global_rate, median_age_days: median(ages) };
 }
 
 // ------------------------------------------------------------------ farm plans and verdicts
@@ -658,13 +721,30 @@ export interface RadarData {
     large_to_small: number;
     generic_rows: number;
     ablation: { term: string; loo: number; small_to_large: number; large_to_small: number }[];
+    /** Full-precision coefficients, exported so the page recomputes every implied value itself. */
+    coef: { alpha: number; beta: number; offsets: Record<string, number> };
   };
   odds: {
     universe_n: number;
     base_rate: number;
     brier: number;
     ablation: { term: string; brier: number }[];
+    /**
+     * The fitted odds model at full precision — weights, the feature scaling they were fit under,
+     * the shrunk category token rates and the age imputation — so the page recomputes every row's
+     * odds term by term and the contributions sum to the logit in the open.
+     */
+    coef: {
+      weights: number[];
+      feature_mu: number[];
+      feature_sd: number[];
+      category_rates: Record<string, number>;
+      global_rate: number;
+      median_age_days: number;
+    };
   };
+  /** The verdict's priced constants, exported for the page's recomputation. */
+  verdict_coef: { priced_share: number; farm_line: number; thin_line: number };
   verdict_rule: string;
   verdict_counts: { Farm: number; Thin: number; Skip: number };
   comps: CompRow[];
@@ -672,7 +752,13 @@ export interface RadarData {
   integrity: { board_sha256: string; dossier_sha256: string } | null;
 }
 
-const VALUE_TERMS = ['Base rate only', '+ β on log TVL', '+ Category offsets — the model', '+ Class penalty (tested, rejected)'];
+const VALUE_TERMS = [
+  'Base rate only',
+  '+ β on log TVL',
+  '+ Category offsets — the model',
+  '+ Class penalty (tested, rejected)',
+  '+ 7d growth, age — tested and rejected',
+];
 const ODDS_TERMS = ['Base rate only', '+ TVL, age, chains, 7d change', '+ Category token rate', '+ Class penalty — the model'];
 
 /** Build the board and every figure the dashboard shows, from the snapshot alone. */
@@ -683,8 +769,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const full = fitValue(comps, compIdx, 2);
 
   // The evaluations: both models graded out of sample, term by term.
-  const valueAblation = [0, 1, 2, 3].map((mode) => {
-    const e = evalValue(comps, mode);
+  const valueAblation = [0, 1, 2, 3, 4].map((mode) => {
+    const e = evalValue(comps, mode, snapshot.as_of);
     return { term: VALUE_TERMS[mode]!, loo: e.loo, small_to_large: e.small_to_large, large_to_small: e.large_to_small };
   });
   const rows758 = oddsRows(snapshot);
@@ -784,7 +870,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     as_of: snapshot.as_of,
     source: snapshot.source,
     floor_usd: snapshot.floor_usd,
-    model_version: 'radar-net-4',
+    model_version: 'radar-net-5',
     ledger,
     value: {
       fit_n: comps.length,
@@ -795,13 +881,22 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       large_to_small: valueAblation[2]!.large_to_small,
       generic_rows: generic,
       ablation: valueAblation,
+      coef: {
+        alpha: full.alpha,
+        beta: full.beta,
+        offsets: Object.fromEntries(
+          [...full.offsets.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1)).map(([cat, o]) => [cat, o.offset]),
+        ),
+      },
     },
     odds: {
       universe_n: rows758.length,
       base_rate: Math.round(mean(rows758.map((r) => r.y)) * 10000) / 10000,
       brier: oddsAblation[3]!.brier,
       ablation: oddsAblation,
+      coef: oddsCoef(snapshot, rows758, wOdds),
     },
+    verdict_coef: { priced_share: FARM_PRICED_SHARE, farm_line: FARM_LINE_PER_HOUR, thin_line: THIN_LINE_PER_HOUR },
     verdict_rule:
       'Verdict from each row’s own farm plan, priced net: expected = token odds × 0.001% of implied value (the share of a launch one small plan is priced against); ' +
       'net = expected − the plan’s gas, priced by its chain’s class (Ethereum dearest, Solana cheapest) − a 0.5% round-trip fee on the plan’s capital; ' +

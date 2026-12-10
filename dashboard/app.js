@@ -3,6 +3,13 @@
 // full 758-protocol ledger. No network: every byte it shows is in data.js. The frame-1 strips are
 // the entry's claims, each one computed by main.ts from the sealed snapshot: the ledger accounting,
 // the in-process integrity rebuild with its checksums, and the out-of-sample model scores.
+//
+// This page is also a second implementation of the models. data.js carries the fitted coefficients
+// at full precision — the value line and its category offsets, the odds weights with their feature
+// scaling and category token rates, the verdict's priced constants — and the functions below
+// recompute every row's implied value, token odds, net per hour and verdict from those coefficients
+// and the row's own record, then compare against the board main.ts wrote. The strip prints the
+// count that agree; a row that disagrees is named, not hidden.
 (function () {
   'use strict';
 
@@ -10,7 +17,7 @@
   if (!DATA) return;
   var app = document.getElementById('board');
   var params = new URLSearchParams(location.search);
-  var state = { tab: 'board', q: '', verdict: 'all', category: 'all', watch: false, selected: null };
+  var state = { tab: 'board', q: '', verdict: 'all', category: 'all', watch: false, selected: null, sortKey: 'rank', sortDir: 1 };
 
   function esc(s) {
     return String(s === null || s === undefined ? '' : s).replace(/[&<>"']/g, function (c) {
@@ -39,6 +46,61 @@
   var V = DATA.value;
   var O = DATA.odds;
 
+  // ---- recomputation: the models again, from the coefficients in data.js -----------------------
+  // impliedFrom rebuilds the value line (alpha + beta x log10 TVL + the category's shrunk offset);
+  // oddsFrom rebuilds the logistic logit term by term under the scaling the weights were fit with;
+  // netPerHour and verdictOf reprice the plan exactly as the verdict rule states. Board rows are
+  // ranked, so their class-penalty flag is 0 by construction — the term is still shown in detail.
+  function impliedFrom(row) {
+    var off = V.coef.offsets[row.category] || 0;
+    return Math.max(1, Math.round(Math.pow(10, V.coef.alpha + V.coef.beta * Math.log10(row.tvl_usd) + off)));
+  }
+  function oddsTerms(row) {
+    var c = O.coef;
+    var raw = [
+      Math.log10(row.tvl_usd),
+      Math.log1p(row.age_days === null || row.age_days === undefined ? c.median_age_days : row.age_days),
+      row.chains.length,
+      Math.min(120, Math.max(-60, row.change_7d || 0)) / 100
+    ];
+    var labels = ['log TVL', 'age (log days)', 'chain count', '7d change (clipped)'];
+    var terms = [{ label: 'intercept', value: c.weights[0] }];
+    for (var f = 0; f < 4; f++) {
+      terms.push({ label: labels[f], value: c.weights[f + 1] * ((raw[f] - c.feature_mu[f]) / c.feature_sd[f]) });
+    }
+    var rate = c.category_rates[row.category];
+    if (rate === undefined) rate = c.global_rate;
+    terms.push({ label: 'category token rate (' + (rate * 100).toFixed(1) + '%)', value: c.weights[5] * rate });
+    terms.push({ label: 'class penalty flag (0 on the board)', value: 0 });
+    return terms;
+  }
+  function oddsFrom(row) {
+    var z = oddsTerms(row).reduce(function (s, t) { return s + t.value; }, 0);
+    return z >= 0 ? 1 / (1 + Math.exp(-z)) : Math.exp(z) / (1 + Math.exp(z));
+  }
+  function netPerHour(row) {
+    var gross = impliedFrom(row) * oddsFrom(row) * DATA.verdict_coef.priced_share;
+    return (gross - row.gas_usd - row.fees_usd) / (row.active_minutes / 60);
+  }
+  function verdictOf(net) {
+    if (net >= DATA.verdict_coef.farm_line) return 'Farm';
+    if (net >= DATA.verdict_coef.thin_line) return 'Thin';
+    return 'Skip';
+  }
+  // The audit: every row recomputed and compared with the board's printed figures — implied value
+  // to the dollar, odds to their printed rounding, net per hour to the cent, verdict exactly.
+  var audit = (function () {
+    var bad = [];
+    DATA.rows.forEach(function (r) {
+      var ok = impliedFrom(r) === r.implied_value_usd &&
+        Math.abs(oddsFrom(r) - r.token_odds) <= 0.0005 &&
+        Math.abs(netPerHour(r) - r.net_per_hour) <= 0.01 &&
+        verdictOf(netPerHour(r)) === r.verdict;
+      if (!ok) bad.push(r.slug);
+    });
+    return { agreed: DATA.rows.length - bad.length, total: DATA.rows.length, bad: bad };
+  })();
+
   function header() {
     return '<h1>Token Radar <span class="thin">— the net edition</span></h1>' +
       '<p class="sub">Every protocol in the sealed DefiLlama snapshot (' + esc(DATA.as_of) + '), accounted for and ranked: ' +
@@ -55,6 +117,11 @@
     return '<div class="strip"><span class="tag">LEDGER</span><span><b>' + L.total + ' = ' + L.ranked + ' ranked + ' + L.already_token +
         ' already token + ' + L.excluded + ' excluded by class</b> — ' + classes + '. Nothing in the snapshot is dropped silently.</span></div>' +
       '<div class="strip integrity">' + integ + '</div>' +
+      '<div class="strip recompute"><span class="tag">RECOMPUTED</span><span>' +
+      (audit.bad.length === 0
+        ? '<span class="ok">✓ ' + audit.agreed + ' of ' + audit.total + ' rows recomputed on this page</span> — implied value, token odds, net $/h and verdict rebuilt in your browser from the coefficients in data.js, agreeing with the board to the dollar, the cent and the verdict.'
+        : '<b>' + audit.agreed + ' of ' + audit.total + ' rows recomputed on this page</b> — rows that disagree: ' + esc(audit.bad.join(', '))) +
+      '</span></div>' +
       '<div class="strip evidence"><span class="tag">EVIDENCE</span><span>Value model on ' + V.fit_n + ' traded comps: <b>β ' + f4(V.beta) + '</b> · LOO median |log₁₀ error| <b>' + f4(V.loo) + '</b> · ' +
         'walk-forward small→large ' + f4(V.small_to_large) + ', large→small ' + f4(V.large_to_small) + ' · generic-multiple rows <b>' + V.generic_rows + '/' + L.ranked +
         ' (' + (100 * V.generic_rows / L.ranked).toFixed(1) + '%)</b> · Token odds: LOO Brier <b>' + f4(O.brier) + '</b> vs base rate ' + f4(O.ablation[0].brier) +
@@ -75,7 +142,7 @@
   }
 
   function filteredRows() {
-    return DATA.rows.filter(function (r) {
+    var rows = DATA.rows.filter(function (r) {
       if (state.watch && !r.watchlist) return false;
       if (state.verdict !== 'all' && r.verdict !== state.verdict) return false;
       if (state.category !== 'all' && r.category !== state.category) return false;
@@ -85,6 +152,19 @@
       }
       return true;
     });
+    var key = state.sortKey;
+    rows.sort(function (a, b) {
+      var av = a[key] === null || a[key] === undefined ? -Infinity : a[key];
+      var bv = b[key] === null || b[key] === undefined ? -Infinity : b[key];
+      if (av !== bv) return (av - bv) * state.sortDir;
+      return a.rank - b.rank;
+    });
+    return rows;
+  }
+
+  function sortHead(key, label) {
+    var arrow = state.sortKey === key ? (state.sortDir === 1 ? ' ▲' : ' ▼') : '';
+    return '<th class="num sortable" data-sort="' + key + '" title="Click to sort">' + label + arrow + '</th>';
   }
 
   function boardView() {
@@ -99,8 +179,8 @@
       '<select id="category"><option value="all">All categories</option>' + cats + '</select>' +
       '<label><input type="checkbox" id="watch"' + (state.watch ? ' checked' : '') + '> Watchlist only (40)</label>' +
       '<span class="count">' + rows.length + ' of ' + DATA.rows.length + ' rows</span></div>';
-    html += '<table><thead><tr><th class="num">#</th><th>Protocol</th><th>Category</th><th class="num">TVL</th><th class="num">7d</th>' +
-      '<th class="num">Implied value</th><th class="num">Token odds</th><th>Verdict</th><th class="num">Net $/h</th></tr></thead><tbody>';
+    html += '<table><thead><tr>' + sortHead('rank', '#') + '<th>Protocol</th><th>Category</th>' + sortHead('tvl_usd', 'TVL') + sortHead('change_7d', '7d') +
+      sortHead('implied_value_usd', 'Implied value') + sortHead('token_odds', 'Token odds') + '<th>Verdict</th>' + sortHead('net_per_hour', 'Net $/h') + '</tr></thead><tbody>';
     rows.forEach(function (r) {
       html += '<tr data-slug="' + esc(r.slug) + '"><td class="num">' + r.rank + '</td>' +
         '<td><span class="name">' + esc(r.name) + '</span>' + (r.watchlist ? '<span class="wl">WATCHLIST</span>' : '') + '<br><span class="slug">' + esc(r.slug) + '</span></td>' +
@@ -134,6 +214,15 @@
       ' (= ' + f4(r.beta_term) + ') + category offset ' + (r.category_offset >= 0 ? '+' : '') + f4(r.category_offset) + ' = ' + f4(r.log10_implied) + ' → ' + fmtUsd(r.implied_value_usd) + '</div>' +
       '<p>The offset is ' + esc(r.category || 'this category') + '’s mean residual on the traded comps, shrunk toward zero by n/(n+4); ' +
       (r.category_offset === 0 ? 'a zero offset means the pooled market line prices this row — no category multiple is invented for it.' : 'it is what the market itself pays for this category, per unit of TVL, beyond the pooled line.') + '</p>' +
+      '<h3>Why these odds — term by term</h3>' +
+      '<table class="plain odds"><thead><tr><th>Logit term</th><th class="num">Contribution</th></tr></thead><tbody>' +
+      oddsTerms(r).map(function (t) {
+        return '<tr><td>' + esc(t.label) + '</td><td class="num ' + (t.value >= 0 ? 'pos' : 'neg') + '">' + (t.value >= 0 ? '+' : '') + t.value.toFixed(3) + '</td></tr>';
+      }).join('') +
+      '<tr><td><b>logit → token odds</b></td><td class="num"><b>' + oddsTerms(r).reduce(function (s, t) { return s + t.value; }, 0).toFixed(3) +
+      ' → ' + (oddsFrom(r) * 100).toFixed(1) + '%</b></td></tr></tbody></table>' +
+      '<p>Each contribution is the fitted weight times this row’s standardised feature, recomputed on this page from the coefficients in data.js; the terms sum to the logit, and the logit is the odds above. ' +
+      '7d growth and age enter through the token odds and the verdict, not the price.</p>' +
       '<h3>Why this verdict — the plan’s own net arithmetic</h3>' +
       '<div class="formula">expected ' + (r.token_odds * 100).toFixed(1) + '% odds × 0.001% × ' + fmtUsd(r.implied_value_usd) + ' = $' + Number(r.gross_usd).toFixed(2) + ' · gas $' + r.gas_usd +
       ' · fees $' + Number(r.fees_usd).toFixed(2) + ' · active time ' + r.active_minutes + ' min → net $' + (r.gross_usd - r.gas_usd - r.fees_usd).toFixed(2) + ' = $' + Number(r.net_per_hour).toFixed(2) + '/h → ' + r.verdict.toUpperCase() + '</div>' +
@@ -161,6 +250,10 @@
       ablTable(va, ['LOO |log₁₀ err|', 'Small→large', 'Large→small'], function (r) { return [r.loo, r.small_to_large, r.large_to_small]; }) +
       '<p><b>β on TVL does the heavy lifting</b> (LOO ' + f4(va[0].loo) + ' → ' + f4(va[1].loo) + ' alone). Category offsets cost a little LOO (' + f4(va[2].loo) + ') and buy a lot of extrapolation: small→large improves ' + f4(va[1].small_to_large) + ' → ' + f4(va[2].small_to_large) + ', which is the direction a radar actually predicts — small protocols at launch values. ' +
       'A class penalty was <b>tested and rejected</b>: it worsens LOO (' + f4(va[3].loo) + ') and splits both ways, so the frozen model does not carry it. ' +
+      'Clipped 7-day growth and log age were <b>tested and rejected</b> the same way: LOO worsens ' + f4(va[2].loo) + ' → ' + f4(va[4].loo) +
+      ' and large→small worsens ' + f4(va[2].large_to_small) + ' → ' + f4(va[4].large_to_small) +
+      ', even though small→large improves ' + f4(va[2].small_to_large) + ' → ' + f4(va[4].small_to_large) +
+      ' — a term that only helps one split is not evidence. <b>7d growth and age enter through the token odds and the verdict, not the price.</b> ' +
       '<b>' + V.generic_rows + ' of ' + L.ranked + ' board rows (' + (100 * V.generic_rows / L.ranked).toFixed(1) + '%)</b> are priced by the pooled line alone, because their category has no traded member to learn an offset from.</p></div>';
     html += '<div class="panel"><h2>The token-odds model — will it ever record a token?</h2>' +
       '<p>A logistic regression over all <b>' + O.universe_n + '</b> protocols (outcome: a token is recorded; base rate ' + (O.base_rate * 100).toFixed(1) + '%), on log TVL, age, chain count and 7-day change, ' +
@@ -213,6 +306,13 @@
     for (var i = 0; i < tabs.length; i++) tabs[i].addEventListener('click', function () {
       state.tab = this.getAttribute('data-tab');
       state.selected = null;
+      render();
+    });
+    var heads = app.querySelectorAll('th[data-sort]');
+    for (var h = 0; h < heads.length; h++) heads[h].addEventListener('click', function () {
+      var key = this.getAttribute('data-sort');
+      if (state.sortKey === key) state.sortDir = -state.sortDir;
+      else { state.sortKey = key; state.sortDir = key === 'rank' ? 1 : -1; }
       render();
     });
     var back = app.querySelector('[data-act="back"]');
