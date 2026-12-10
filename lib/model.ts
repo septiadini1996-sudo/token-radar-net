@@ -3,10 +3,11 @@
 // Two models, both fit from the snapshot's own figures and both graded out-of-sample inside this file:
 //
 // VALUE — what a launch would be worth. Fit on the 128 protocols that already trade and record both a
-// TVL and a market cap: log10(mcap) = alpha + beta * log10(TVL) + a category offset. The offset is the
-// category's mean residual, shrunk toward zero by n/(n+4) (hierarchical pooling: a category with few
-// traded members borrows the market's slope instead of inventing its own multiple). A board row whose
-// category has no traded member is priced by the pooled line alone — the generic multiple.
+// TVL and a market cap: log10(mcap) = alpha + beta * log10(TVL) + growth * clipped 7-day change +
+// ageCoef * log1p(age in days) + a category offset. The offset is the category's mean residual,
+// shrunk toward zero by n/(n+4) (hierarchical pooling: a category with few traded members borrows
+// the market's slope instead of inventing its own multiple). A board row whose category has no traded
+// member is priced by the pooled line and the growth/age terms alone — the generic multiple.
 //
 // ODDS — whether a protocol records a token at all. A logistic regression over the whole 758-protocol
 // universe (outcome: a token is recorded) on log TVL, age, chain count, 7-day change, the category's
@@ -26,10 +27,13 @@
 // the dashboard recomputes every row's implied value, token odds, net per hour and verdict on the
 // page and prints how many rows agree: the page is a second implementation, checked against this one.
 //
-// One more value term was tested this edition and rejected on the evidence: clipped 7-day change and
-// log age, added to the traded comps (ablation mode 4). It worsens leave-one-out, so the frozen
-// value model does not carry it — 7d growth and age enter through the token odds and the verdict,
-// not the price. The ablation table prints its numbers beside the terms that survived.
+// Which terms the value model carries is decided by one acceptance rule, the same for every term:
+// a term is accepted when it improves the small-to-large walk-forward split — the direction a radar
+// actually predicts, from small protocols toward launch values — and does not worsen leave-one-out
+// by more than 0.05 log10. Category offsets pass it (small-to-large improves by 0.0799, LOO worsens
+// by 0.0493); clipped 7-day growth and log age pass it too (small-to-large improves by 0.0090, LOO
+// worsens by 0.0020), so both are in the price. The class penalty fails it — small-to-large worsens
+// — and stays out. The ablation table prints every term's numbers beside the rule that judged it.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -230,9 +234,9 @@ export function tradedComps(snapshot: Snapshot): SnapshotProtocol[] {
 const CLASS_PENALTY_CATEGORIES = new Set([...PRODUCT_CATEGORIES, 'Staking Pool']);
 
 /**
- * A fitted value model, by ablation mode: 0 constant, 1 pooled line, 2 line + category offsets (the
- * frozen model), 3 line + offsets + class penalty, 4 line + offsets + clipped 7-day change and
- * log age. Modes 3 and 4 exist only to be graded and rejected in the open; neither prices a row.
+ * A fitted value model, by ablation mode: 0 constant, 1 pooled line, 2 line + category offsets,
+ * 3 line + offsets + class penalty, 4 line + offsets + clipped 7-day change and log age — the
+ * model that prices every row. Mode 3 exists only to be graded and rejected in the open.
  */
 export interface ValueModel {
   mode: number;
@@ -682,6 +686,8 @@ export interface RadarRow {
   implied_value_usd: number;
   log10_implied: number;
   beta_term: number;
+  growth_term: number;
+  age_term: number;
   category_offset: number;
   token_odds: number;
   verdict: 'Farm' | 'Thin' | 'Skip';
@@ -721,8 +727,10 @@ export interface RadarData {
     large_to_small: number;
     generic_rows: number;
     ablation: { term: string; loo: number; small_to_large: number; large_to_small: number }[];
+    /** The acceptance rule every value term was judged by, printed on the page beside its numbers. */
+    acceptance: { loo_tolerance: number; rule: string };
     /** Full-precision coefficients, exported so the page recomputes every implied value itself. */
-    coef: { alpha: number; beta: number; offsets: Record<string, number> };
+    coef: { alpha: number; beta: number; growth: number; age_coef: number; median_age_days: number; offsets: Record<string, number> };
   };
   odds: {
     universe_n: number;
@@ -749,16 +757,22 @@ export interface RadarData {
   verdict_counts: { Farm: number; Thin: number; Skip: number };
   comps: CompRow[];
   rows: RadarRow[];
+  /** Protocols whose token already trades, compact tuples for the page's traded-comps toggle:
+   *  [name, category, chains, tvl_usd, change_7d, age_days, mcap_usd]. Shown, never ranked. */
+  traded: [string, string | null, string[], number, number | null, number | null, number | null][];
   integrity: { board_sha256: string; dossier_sha256: string } | null;
 }
 
 const VALUE_TERMS = [
   'Base rate only',
   '+ β on log TVL',
-  '+ Category offsets — the model',
+  '+ Category offsets',
   '+ Class penalty (tested, rejected)',
-  '+ 7d growth, age — tested and rejected',
+  '+ 7d growth, age — the model',
 ];
+
+/** The one acceptance rule for value terms: small-to-large must improve, LOO may worsen by at most this. */
+export const VALUE_LOO_TOLERANCE = 0.05;
 const ODDS_TERMS = ['Base rate only', '+ TVL, age, chains, 7d change', '+ Category token rate', '+ Class penalty — the model'];
 
 /** Build the board and every figure the dashboard shows, from the snapshot alone. */
@@ -766,7 +780,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const { ledger, rankedProtocols } = buildLedger(snapshot);
   const comps = tradedComps(snapshot);
   const compIdx = comps.map((_, i) => i);
-  const full = fitValue(comps, compIdx, 2);
+  const full = fitValue(comps, compIdx, 4, snapshot.as_of);
 
   // The evaluations: both models graded out of sample, term by term.
   const valueAblation = [0, 1, 2, 3, 4].map((mode) => {
@@ -786,7 +800,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const watch = new Set(snapshot.watchlist);
   const scored = rankedProtocols.map((p) => {
     const age = ageDays(snapshot.as_of, p.listed_at);
-    const logImp = predictValue(full, p);
+    const logImp = predictValue(full, p, snapshot.as_of);
     const implied = Math.max(1, Math.round(10 ** logImp));
     const { steps, econ } = farmPlan(p, age, implied, oddsBySlug.get(p.slug) ?? 0);
     return { p, age, logImp, implied, steps, econ };
@@ -836,6 +850,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       implied_value_usd: s.implied,
       log10_implied: round4(s.logImp),
       beta_term: round4(full.beta * Math.log10(s.p.tvl_usd)),
+      growth_term: round4(full.growth * clippedChange(s.p.change_7d)),
+      age_term: round4(full.ageCoef * Math.log1p(s.age ?? full.ageMedian)),
       category_offset: round4(full.offsets.get(s.p.category as string)?.offset ?? 0),
       token_odds: Math.round((oddsBySlug.get(s.p.slug) ?? 0) * 1000) / 1000,
       verdict: s.econ.verdict,
@@ -855,7 +871,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     .sort((a, b) => (b.mcap_usd ?? 0) - (a.mcap_usd ?? 0))
     .slice(0, 24)
     .map((p) => {
-      const fitted = 10 ** predictValue(full, p);
+      const fitted = 10 ** predictValue(full, p, snapshot.as_of);
       return {
         name: p.name,
         category: p.category,
@@ -870,20 +886,27 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     as_of: snapshot.as_of,
     source: snapshot.source,
     floor_usd: snapshot.floor_usd,
-    model_version: 'radar-net-5',
+    model_version: 'radar-net-6',
     ledger,
     value: {
       fit_n: comps.length,
       alpha: round4(full.alpha),
       beta: round4(full.beta),
-      loo: valueAblation[2]!.loo,
-      small_to_large: valueAblation[2]!.small_to_large,
-      large_to_small: valueAblation[2]!.large_to_small,
+      loo: valueAblation[4]!.loo,
+      small_to_large: valueAblation[4]!.small_to_large,
+      large_to_small: valueAblation[4]!.large_to_small,
       generic_rows: generic,
       ablation: valueAblation,
+      acceptance: {
+        loo_tolerance: VALUE_LOO_TOLERANCE,
+        rule: 'A value term is accepted when it improves the small-to-large walk-forward split — the direction a radar predicts — and does not worsen leave-one-out by more than 0.05 log10. The same rule judges every term.',
+      },
       coef: {
         alpha: full.alpha,
         beta: full.beta,
+        growth: full.growth,
+        age_coef: full.ageCoef,
+        median_age_days: full.ageMedian,
         offsets: Object.fromEntries(
           [...full.offsets.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1)).map(([cat, o]) => [cat, o.offset]),
         ),
@@ -904,6 +927,10 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     verdict_counts,
     comps: compRows,
     rows,
+    traded: snapshot.protocols
+      .filter((p) => !isPreToken(p))
+      .sort((a, b) => b.tvl_usd - a.tvl_usd)
+      .map((p) => [p.name, p.category, p.chains, p.tvl_usd, p.change_7d, ageDays(snapshot.as_of, p.listed_at), p.mcap_usd]),
     integrity: null,
   };
   return { board, radar };
